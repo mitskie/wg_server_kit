@@ -1,0 +1,35 @@
+# wg-manager-firewall.service — восстановление nftables-правил VPN при загрузке
+# (ТЗ7 §2.1). Устанавливается в /etc/systemd/system/wg-manager-firewall.service
+# сценарием install.sh; включается вместе с установкой менеджера.
+#
+# ПОРЯДОК ЗАПУСКА (требование ТЗ7 §2.1.2): сеть доступна (After/Wants=
+# network-online.target) -> firewall восстановлен из сохранённой конфигурации
+# менеджера (/etc/wg-manager/firewall.ruleset) -> только затем запускаются
+# WireGuard и AmneziaWG (Before=wg-quick@wg0.service awg-quick@awg0.service).
+#
+# БЕЗОПАСНОЕ ПОВЕДЕНИЕ (ТЗ7 §2.1.7): при неудаче восстановления firewall юнит
+# завершается ошибкой; юниты wg-quick@wg0.service и awg-quick@awg0.service
+# имеют drop-in (/etc/systemd/system/<unit>.service.d/50-wg-manager.conf)
+# с Requires=wg-manager-firewall.service — VPN НЕ запускается с отсутствующими
+# обязательными правилами маршрутизации, NAT и изоляции.
+#
+# Идемпотентность: wg-manager firewall boot повторно применяет сохранённый
+# ruleset (add table + flush table + полный блок — только собственная таблица
+# менеджера inet wgmanager; чужие таблицы не затрагиваются; flush ruleset НЕ
+# используется). Правила восстанавливаются из СОХРАНЁННОЙ конфигурации
+# менеджера, а не из временных файлов /run (ТЗ7 §2.1.3).
+
+[Unit]
+Description=wg-manager: восстановление nftables firewall для WireGuard/AmneziaWG
+Documentation=file:/etc/wg-manager/firewall.ruleset
+Wants=network-online.target
+After=network-online.target
+Before=wg-quick@wg0.service awg-quick@awg0.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/wg-manager firewall boot
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

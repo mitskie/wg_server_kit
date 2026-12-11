@@ -1,0 +1,498 @@
+#!/usr/bin/env bash
+# wg-manager — единый менеджер WireGuard и AmneziaWG (Ubuntu Server 24.04/26.04 LTS)
+# Полная справка: wg-manager help. Документация: docs/ в каталоге проекта.
+# shellcheck shell=bash
+set -Eeuo pipefail
+umask 077
+
+WGM_LIB_DIR=""
+for _d in "$(dirname "${BASH_SOURCE[0]}")/lib" "/usr/local/lib/wg-manager/lib"; do
+    if [[ -f "$_d/common.sh" ]]; then WGM_LIB_DIR="$_d"; break; fi
+done
+[[ -n "$WGM_LIB_DIR" ]] || { printf 'wg-manager: библиотеки не найдены\n' >&2; exit 4; }
+# shellcheck source=lib/common.sh
+. "$WGM_LIB_DIR/common.sh"
+# shellcheck source=lib/wireguard.sh
+. "$WGM_LIB_DIR/wireguard.sh"
+# shellcheck source=lib/amneziawg.sh
+. "$WGM_LIB_DIR/amneziawg.sh"
+# shellcheck source=lib/firewall.sh
+. "$WGM_LIB_DIR/firewall.sh"
+# shellcheck source=lib/clients.sh
+. "$WGM_LIB_DIR/clients.sh"
+# shellcheck source=lib/backup.sh
+. "$WGM_LIB_DIR/backup.sh"
+# shellcheck source=lib/diagnostics.sh
+. "$WGM_LIB_DIR/diagnostics.sh"
+
+usage_error() {
+    printf 'wg-manager: %s\n\n' "$*" >&2
+    print_usage >&2
+    exit 2
+}
+
+print_usage() {
+    cat <<'USAGE'
+wg-manager v1.5.7 — управление WireGuard и AmneziaWG на Ubuntu Server 24.04/26.04 LTS
+
+Использование: wg-manager <команда> [аргументы]
+
+Команды:
+  status                                  состояние сервера (read-only)
+  add wg|awg NAME [ОПЦИИ]                 добавить клиента и выдать конфиг
+      Опции: --ip IPv4 | --auto-ip        адрес: указать вручную или автоматически
+              --dns IPv4[,IPv4...]         DNS в клиентском конфиге (необязателен)
+              --allowed-ips СПИСОК        AllowedIPs (по умолчанию 0.0.0.0/0)
+              --keepalive N                PersistentKeepalive (по умолчанию НЕ задаётся)
+              --stdout | --qr              выдача: файл в stdout либо QR в терминал
+  list [wg|awg]                            список клиентов
+  show wg|awg NAME                         сведения о клиенте (без приватного ключа)
+  renew wg|awg NAME [--stdout|--qr]        ротация ключей клиента (старый ключ отзывается)
+  disable wg|awg NAME                      отключить клиента (переживает reboot)
+  enable wg|awg NAME                       включить клиента
+  remove wg|awg NAME [--yes]               удалить клиента полностью (спрашивает
+                                           подтверждение; --yes — без запроса)
+  install-awg [--generation auto|1.0|1.5|2.0|3.0|3.1] [--reset-profile]
+                                           установить AmneziaWG из официального PPA;
+                                           auto выбирает максимум возможностей ядра;
+                                           --reset-profile — только после remove-awg,
+                                           с повторной выдачей клиентских конфигов
+                                           (служба awg-quick@awg0)
+  remove-awg [--purge-packages] [--yes]    убрать AmneziaWG (WireGuard не затрагивается;
+                                           --yes — без запроса подтверждения)
+  diagnose                                 диагностика (read-only)
+  backup [ПУТЬ]                            зашифрованная резервная копия (пароль с tty)
+  restore ФАЙЛ [--yes] [--force]           восстановление (транзакционно: любой сбой —
+                                           откат файлов/runtime/firewall с проверкой)
+  firewall [status|apply|remove] [--force]  firewall nftables (по умолчанию status)
+  firewall ruleset [--with-awg|--without-awg]  показать сгенерированный ruleset
+  firewall boot                            повторное применение СОХРАНЁННОЙ
+                                           конфигурации (для юнита
+                                           wg-manager-firewall.service при загрузке)
+  rebuild [wg|awg]                         перестроить конфиг из реестра и применить
+  help | version                           справка | версия
+
+Коды выхода:
+  0 — успешно;  1 — ошибка операции (состояние не изменено или откачено);
+  2 — ошибка аргументов/архива;  3 — критично: откат не удался, состояние неизвестно;
+  4 — отсутствует необходимый компонент (например, AWG не установлен).
+
+Окружение для автоматизации: WGM_CONFIRM=yes|no (ответ на подтверждения),
+WGM_PASSFILE=файл (пароль резервной копии), WGM_FW_FORCE=--force.
+WG_MANAGER_ROOT (по умолчанию "/") — корень установки; используется тестами.
+USAGE
+}
+
+require_proto() {
+    case "$1" in
+        wg|awg) return 0 ;;
+        *) usage_error "протокол должен быть wg или awg, получено: '${1:-пусто}'" ;;
+    esac
+}
+
+arg_value() {
+    # arg_value <имя-опции> — следующее значение $2 или ошибка использования
+    local opt="$1" val="${2-}"
+    [[ -n "$val" ]] || usage_error "опция $opt требует значение"
+    printf '%s' "$val"
+}
+
+# ---------------------------------------------------------------------------
+# Команды (разбор аргументов)
+# ---------------------------------------------------------------------------
+cli_add() {
+    local proto="${1-}"
+    [[ -n "$proto" ]] || usage_error "add: не хватает аргумента PROTO (wg|awg)"
+    require_proto "$proto"
+    local name="${2-}"
+    [[ -n "$name" ]] || usage_error "add $proto: не хватает аргумента NAME"
+    shift 2
+    local ip="auto" dns="" allowed="0.0.0.0/0" keepalive="" emit="tty"
+    while (($#)); do
+        case "$1" in
+            --ip)           ip="$(arg_value "$1" "${2-}")"; shift 2 ;;
+            --auto-ip)      ip="auto"; shift ;;
+            --dns)          dns="$(arg_value "$1" "${2-}")"; shift 2 ;;
+            --no-dns)       dns=""; shift ;;
+            --allowed-ips)  allowed="$(arg_value "$1" "${2-}")"; shift 2 ;;
+            --keepalive)    keepalive="$(arg_value "$1" "${2-}")"; shift 2 ;;
+            --stdout)       emit="stdout"; shift ;;
+            --qr)           emit="qr"; shift ;;
+            -*)             usage_error "add: неизвестная опция '$1'" ;;
+            *)              usage_error "add: неожиданный аргумент '$1' (имя уже задано?)" ;;
+        esac
+    done
+    require_root
+    wgm_load_config
+    op_add "$proto" "$name" "$ip" "$dns" "$allowed" "$keepalive" "$emit"
+}
+
+cli_renew() {
+    local proto="${1-}"
+    [[ -n "$proto" ]] || usage_error "renew: не хватает аргумента PROTO (wg|awg)"
+    require_proto "$proto"
+    local name="${2-}"
+    [[ -n "$name" ]] || usage_error "renew $proto: не хватает аргумента NAME"
+    shift 2
+    local emit="stdout"
+    while (($#)); do
+        case "$1" in
+            --stdout) emit="stdout"; shift ;;
+            --qr)     emit="qr"; shift ;;
+            -*)       usage_error "renew: неизвестная опция '$1'" ;;
+            *)        usage_error "renew: неожиданный аргумент '$1'" ;;
+        esac
+    done
+    require_root
+    wgm_load_config
+    op_renew "$proto" "$name" "$emit"
+}
+
+cli_status_toggle() {
+    # disable/enable
+    local action="$1"
+    local proto="${2-}"
+    [[ -n "$proto" ]] || usage_error "$action: не хватает аргумента PROTO (wg|awg)"
+    require_proto "$proto"
+    local name="${3-}"
+    [[ -n "$name" ]] || usage_error "$action $proto: не хватает аргумента NAME"
+    shift 3
+    while (($#)); do
+        usage_error "$action: неизвестный аргумент '$1'"
+    done
+    require_root
+    wgm_load_config
+    local newstatus="enabled"
+    [[ "$action" == "disable" ]] && newstatus="disabled"
+    op_set_status "$proto" "$name" "$newstatus"
+}
+
+cli_remove() {
+    local proto="${1-}"
+    [[ -n "$proto" ]] || usage_error "remove: не хватает аргумента PROTO (wg|awg)"
+    require_proto "$proto"
+    local name="${2-}"
+    [[ -n "$name" ]] || usage_error "remove $proto: не хватает аргумента NAME"
+    shift 2
+    local yes=0
+    while (($#)); do
+        case "$1" in
+            --yes) yes=1; shift ;;
+            *) usage_error "remove: неизвестный аргумент '$1'" ;;
+        esac
+    done
+    require_root
+    wgm_load_config
+    # ТЗ7 §2.4: --yes ДЕЙСТВИТЕЛЬНО отключает интерактивный запрос — работает
+    # без TTY и без WGM_CONFIRM (ранее парсер принимал флаг, но confirm
+    # всё равно спрашивал; успешный разбор без удаления не был исправлением)
+    if (( yes )); then
+        WGM_CONFIRM=yes
+    fi
+    confirm "Удалить клиента '$name' ($proto) полностью (ключ отзывается)?" || die "$RC_USAGE" "удаление отменено"
+    op_remove "$proto" "$name"
+}
+
+cli_list() {
+    local proto="${1:-all}"
+    if [[ "$proto" != "all" ]]; then
+        require_proto "$proto"
+    fi
+    shift $(( $# > 0 ? 1 : 0 ))
+    while (($#)); do
+        usage_error "list: неизвестный аргумент '$1'"
+    done
+    require_root
+    wgm_load_config
+    wgm_lock
+    wgm_sweep_run
+    txn_recover
+    local p
+    for p in wg awg; do
+        [[ "$proto" == "all" || "$proto" == "$p" ]] || continue
+        reg_load "$p"
+        if (( REG_COUNT == 0 )); then
+            printf '— %s: клиентов нет\n' "$p"
+            continue
+        fi
+        printf '%-24s %-6s %-16s %-10s %-16s %s\n' "NAME($p)" "PROTO" "IP" "STATUS" "CREATED" "KEEPALIVE"
+        local i
+        for (( i = 0; i < REG_COUNT; i++ )); do
+            printf '%-24s %-6s %-16s %-10s %-16s %s\n' \
+                "${REG_NAMES[i]}" "$p" "${REG_IPS[i]}" "${REG_STATUS[i]}" "${REG_CREATED[i]}" "${REG_KEEP[i]:-—}"
+        done
+    done
+    return 0
+}
+
+cli_show() {
+    local proto="${1-}"
+    [[ -n "$proto" ]] || usage_error "show: не хватает аргумента PROTO (wg|awg)"
+    require_proto "$proto"
+    local name="${2-}"
+    [[ -n "$name" ]] || usage_error "show $proto: не хватает аргумента NAME"
+    shift 2
+    while (($#)); do
+        usage_error "show: неизвестный аргумент '$1'"
+    done
+    require_root
+    wgm_load_config
+    wgm_lock
+    wgm_sweep_run
+    txn_recover
+    reg_load "$proto"
+    local idx
+    idx="$(reg_find_by_name "$name")" || die "$RC_USAGE" "клиент '$name' ($proto) не найден"
+    printf 'Имя:           %s\n' "${REG_NAMES[idx]}"
+    printf 'Протокол:      %s\n' "$proto"
+    printf 'IP:            %s\n' "${REG_IPS[idx]}"
+    printf 'Публичный ключ:%s\n' "${REG_PUBKEYS[idx]}"
+    printf 'Статус:        %s\n' "${REG_STATUS[idx]}"
+    printf 'AllowedIPs:    %s\n' "${REG_ALLOWED[idx]:-—}"
+    printf 'DNS:           %s\n' "${REG_DNS[idx]:-— (строка DNS отсутствует в конфиге)}"
+    printf 'Keepalive:     %s\n' "${REG_KEEP[idx]:-— (строка PersistentKeepalive отсутствует)}"
+    printf 'Создан:        %s\n' "${REG_CREATED[idx]}"
+    printf 'Обновлён:      %s\n' "${REG_UPDATED[idx]}"
+    local iface
+    iface="$(proto_iface "$proto")"
+    if iface_exists "$iface" && command -v "$(proto_tool "$proto")" >/dev/null 2>&1; then
+        local tool
+        tool="$(proto_tool "$proto")"
+        "$tool" show "$iface" 2>/dev/null | sed -n "/peer: ${REG_PUBKEYS[idx]}/,/^[^ ]/p" | sed 's/^/  /' \
+            || warn "не удалось получить runtime-состояние peer'а (интерфейс поднят?)"
+    fi
+    msg "приватный ключ клиента не хранится на сервере; перевыпуск — wg-manager renew"
+    return 0
+}
+
+cli_status() {
+    while (($#)); do
+        usage_error "status: неизвестный аргумент '$1'"
+    done
+    require_root
+    wgm_load_config
+    local p
+    printf 'wg-manager v%s; ОС: %s\n' "$WG_MANAGER_VERSION" "$(sed -n 's/^PRETTY_NAME=//p' "$(wgm /etc/os-release)" 2>/dev/null | tr -d '"')"
+    for p in wg awg; do
+        local conf iface enabled disabled
+        conf="$(proto_conf_path "$p")"
+        iface="$(proto_iface "$p")"
+        if [[ -f "$conf" ]]; then
+            reg_load "$p"
+            enabled=0; disabled=0
+            local i
+            for (( i = 0; i < REG_COUNT; i++ )); do
+                if [[ "${REG_STATUS[i]}" == "enabled" ]]; then enabled=$(( enabled + 1 ));
+                else disabled=$(( disabled + 1 )); fi
+            done
+            local state="не поднят"
+            iface_exists "$iface" && state="поднят"
+            printf '%s: установлен; интерфейс %s (%s); UDP %s; клиентов: %d активных, %d отключённых\n' \
+                "$p" "$iface" "$state" "$(proto_port "$p")" "$enabled" "$disabled"
+        else
+            printf '%s: не установлен (конфиг отсутствует)\n' "$p"
+        fi
+    done
+    if command -v nft >/dev/null 2>&1; then
+        if fw_table_exists; then
+            printf 'firewall: таблица inet %s применена\n' "$(fw_table)"
+        else
+            printf 'firewall: таблица inet %s НЕ применена (wg-manager firewall apply)\n' "$(fw_table)"
+        fi
+    else
+        printf 'firewall: nft не найден\n'
+    fi
+    return 0
+}
+
+cli_firewall() {
+    local sub="${1:-status}"
+    shift $(( $# > 0 ? 1 : 0 ))
+    local force="no"
+    local mode="auto"
+    while (($#)); do
+        case "$1" in
+            --force)       force="--force"; shift ;;
+            --with-awg)    mode="with-awg"; shift ;;
+            --without-awg) mode="without-awg"; shift ;;
+            -*)            usage_error "firewall: неизвестная опция '$1'" ;;
+            *)             usage_error "firewall: неизвестный аргумент '$1'" ;;
+        esac
+    done
+    require_root
+    wgm_load_config
+    case "$sub" in
+        status)  fw_status ;;
+        ruleset) fw_generate_ruleset "$mode" ;;
+        # ТЗ7 §2.5: apply/remove/boot выполняются под ОБЩЕЙ блокировкой менеджера —
+        # параллельное изменение firewall с restore/install-awg/remove-awg
+        # исключено; wgm_lock реентерабелен для внутренних вызовов под локом
+        apply)
+            wgm_lock
+            wgm_sweep_run
+            txn_recover
+            fw_apply "$mode" "$force"
+            ;;
+        remove)
+            wgm_lock
+            wgm_sweep_run
+            txn_recover
+            fw_remove
+            ;;
+        boot)
+            # повторное применение СОХРАНЁННОЙ конфигурации (юнит
+            # wg-manager-firewall.service, ТЗ7 §2.1); без интерактивных запросов
+            wgm_lock
+            wgm_sweep_run
+            txn_recover
+            fw_boot_apply
+            ;;
+        *)        usage_error "firewall: неизвестная подкоманда '$sub' (status|apply|remove|ruleset|boot)" ;;
+    esac
+    return $?
+}
+
+cli_backup() {
+    local path="auto" passfile=""
+    while (($#)); do
+        case "$1" in
+            --passfile)
+                passfile="$(arg_value "$1" "${2-}")"; shift 2
+                [[ -r "$passfile" ]] || usage_error "--passfile: файл недоступен: $passfile"
+                WGM_PASSFILE="$passfile"
+                ;;
+            -*) usage_error "backup: неизвестная опция '$1'" ;;
+            *)  [[ "$path" == "auto" ]] || usage_error "backup: путь задан дважды"
+                path="$1"; shift ;;
+        esac
+    done
+    require_root
+    cmd_backup "$path"
+}
+
+cli_restore() {
+    local file="${1-}"
+    [[ -n "$file" ]] || usage_error "restore: не хватает аргумента ФАЙЛ"
+    shift
+    local force="" passfile="" yes=0
+    while (($#)); do
+        case "$1" in
+            --yes)      yes=1; shift ;;
+            --force)    force="--force"; shift ;;
+            --passfile)
+                passfile="$(arg_value "$1" "${2-}")"; shift 2
+                [[ -r "$passfile" ]] || usage_error "--passfile: файл недоступен: $passfile"
+                WGM_PASSFILE="$passfile"
+                ;;
+            -*) usage_error "restore: неизвестная опция '$1'" ;;
+            *)  usage_error "restore: неожиданный аргумент '$1'" ;;
+        esac
+    done
+    (( yes )) && WGM_CONFIRM=yes
+    require_root
+    WGM_FW_FORCE="$force" cmd_restore "$file" "$force"
+    return $?
+}
+
+cli_rebuild() {
+    local proto="${1:-all}"
+    if [[ "$proto" != "all" ]]; then
+        require_proto "$proto"
+    fi
+    shift $(( $# > 0 ? 1 : 0 ))
+    while (($#)); do
+        usage_error "rebuild: неизвестный аргумент '$1'"
+    done
+    require_root
+    wgm_load_config
+    if [[ "$proto" == "all" ]]; then
+        op_rebuild "wg"
+        op_rebuild "awg" 2>/dev/null || msg "awg не установлен — rebuild awg пропущен"
+    else
+        op_rebuild "$proto"
+    fi
+    return 0
+}
+
+cli_install_awg() {
+    local generation="auto"
+    while (($#)); do
+        case "$1" in
+            --force) WGM_FW_FORCE="--force"; shift ;;
+            --reset-profile) WGM_AWG_RESET_PROFILE=1; shift ;;
+            --generation)
+                generation="$(arg_value "$1" "${2-}")"; shift 2
+                case "$generation" in
+                    auto|1.0|1.5|2.0|3.0|3.1) ;;
+                    *) usage_error "install-awg: --generation допускает auto|1.0|1.5|2.0|3.0|3.1" ;;
+                esac
+                ;;
+            -*)      usage_error "install-awg: неизвестная опция '$1'" ;;
+            *)       usage_error "install-awg: неожиданный аргумент '$1'" ;;
+        esac
+    done
+    WG_MANAGER_PROTOCOL_AWG_GENERATION="$generation"
+    cmd_install_awg
+    return $?
+}
+
+cli_remove_awg() {
+    local purge="no"
+    local yes=0
+    while (($#)); do
+        case "$1" in
+            --purge-packages) purge="--purge-packages"; shift ;;
+            --yes)           yes=1; shift ;;
+            -*)              usage_error "remove-awg: неизвестная опция '$1'" ;;
+            *)               usage_error "remove-awg: неожиданный аргумент '$1'" ;;
+        esac
+    done
+    # ТЗ7 §2.4 (тот же класс дефекта, что и remove --yes): --yes отключает
+    # интерактивный запрос — без TTY и без WGM_CONFIRM
+    if (( yes )); then
+        WGM_CONFIRM=yes
+    fi
+    confirm "Удалить AmneziaWG из активной конфигурации (WireGuard не затрагивается)?" || die "$RC_USAGE" "удаление отменено"
+    cmd_remove_awg "$purge"
+    return $?
+}
+
+# ---------------------------------------------------------------------------
+# Диспетчер
+# ---------------------------------------------------------------------------
+main() {
+    local cmd="${1-}"
+    [[ -n "$cmd" ]] || { print_usage >&2; exit 2; }
+    shift $(( $# > 0 ? 1 : 0 ))
+    case "$cmd" in
+        status)      cli_status "$@" ;;
+        add)         cli_add "$@" ;;
+        list)        cli_list "$@" ;;
+        show)        cli_show "$@" ;;
+        renew)       cli_renew "$@" ;;
+        disable)     cli_status_toggle disable "$@" ;;
+        enable)      cli_status_toggle enable "$@" ;;
+        remove)      cli_remove "$@" ;;
+        install-awg) cli_install_awg "$@" ;;
+        remove-awg)  cli_remove_awg "$@" ;;
+        diagnose)
+            while (($#)); do usage_error "diagnose: неизвестный аргумент '$1'"; shift; done
+            cmd_diagnose
+            ;;
+        backup)      cli_backup "$@" ;;
+        restore)     cli_restore "$@" ;;
+        firewall)    cli_firewall "$@" ;;
+        rebuild)     cli_rebuild "$@" ;;
+        help|-h|--help) print_usage ;;
+        version|-v|--version)
+            local awg_generation
+            awg_generation="$(awg_params_get generation 2>/dev/null || :)"
+            [[ -n "$awg_generation" ]] || awg_generation="не установлен"
+            printf 'wg-manager %s\nAmneziaWG profile: %s\n' "$WG_MANAGER_VERSION" "$awg_generation"
+            ;;
+        *)           usage_error "неизвестная команда '$cmd'" ;;
+    esac
+    exit $?
+}
+
+main "$@"
